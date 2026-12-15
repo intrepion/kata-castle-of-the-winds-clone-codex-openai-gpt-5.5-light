@@ -31,7 +31,8 @@ const doc={
     addEventListener(n,fn){assert.ok(!handlers.has(n));handlers.set(n,fn);}
 };
 class Dialog extends Element {}
-const c=vm.createContext({document:doc,Element,HTMLElement:Element,HTMLDialogElement:Dialog,
+const deferred=[];
+const c=vm.createContext({setTimeout:fn=>deferred.push(fn),document:doc,Element,HTMLElement:Element,HTMLDialogElement:Dialog,
  localStorage:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,v)}});
 vm.runInContext('Math.random=()=>0.25',c);
 vm.runInContext(code,c,{timeout:3000}); handlers.get('DOMContentLoaded')();
@@ -128,8 +129,139 @@ for(const [spell,msg] of [['mend',/Mend restores/],['ward',/Ward raises/],['reve
   if(spell==='blink') assert.deepEqual(after.dungeon.player,{x:4,y:4});
 }
 
+// A completed charter is persistent; re-entering cannot start another run.
+const lastFloor=fresh();
+lastFloor.floor=4;
+lastFloor.dungeon.monsters=[];
+const lens=lastFloor.dungeon.tiles.find(t=>t.terrain==='floor' && t.x===5 && t.y===4);
+assert.ok(lens);
+lens.terrain='lens';
+lastFloor.dungeon.player={x:4,y:4};
+loadState(lastFloor); assert.equal(key('ArrowRight'),true);
+log(/Recovered the Windglass Lens/); assert.ok(take().hasLens);
+act('return-town'); log(/Victory/); assert.equal(take().won,true);
+act('enter-keep'); log(/Windglass Lens is safe/); assert.match(e('map-title').textContent,/Town/);
+const penniless={...saved,adventurer:{...saved.adventurer,gold:0,pack:[]}};
+loadState(penniless); act('buy-supply'); log(/Not enough gold/); act('sell-spare'); log(/No spare Pack/);
+act('use-supply'); log(/No Field Supply/);
+const full={...saved,adventurer:{...saved.adventurer,gold:99,packLimit:1,pack:['Field Supply']}};
+loadState(full); act('buy-supply'); log(/Pack is full/);
+const emptyMana=fresh(); emptyMana.adventurer.mana=0;
+loadState(emptyMana); cast('mend'); log(/Not enough mana for Mend/);
+act('select-spell',{spellId:'spark'}); tile(6,4); log(/Not enough mana for Spark/);
+act('select-spell',{spellId:'spark'}); act('select-spell',{spellId:'spark'}); log(/Lowered spell hand/);
+const wounded=fresh(); wounded.adventurer.hp=1; wounded.adventurer.mana=2;
+wounded.dungeon.player={x:4,y:4};
+const hexer={...wounded.dungeon.monsters[0],name:'Test Hexer',x:6,y:4,behavior:'Hexer',attack:12};
+wounded.dungeon.monsters=[hexer];
+loadState(wounded); assert.ok(key('ArrowRight'));
+log(/Adventurer falls/); assert.equal(deferred.length,1); deferred.shift()(); assert.equal(e('save-dialog').open,true);
+close('save-dialog');
+assert.equal(take().adventurer.hp,0);
+
+// Exercise the route into the authored final floor as well as the completed charter.
+const approach=fresh();
+approach.floor=3;
+approach.dungeon.monsters=[];
+neighbor(approach,stops.stairs);
+loadState(approach); moveTo(approach,stops.stairs);
+const finalDungeon=take();
+assert.equal(finalDungeon.floor,4);
+assert.equal(finalDungeon.dungeon.tiles.filter(t=>t.terrain==='lens').length,1);
+act('return-town'); act('enter-keep');
+assert.deepEqual(take().dungeon.player,finalDungeon.dungeon.player);
+assert.equal(take().floor,4);
+
+const traveler=structuredClone(modified);
+traveler.dungeon.player={x:4,y:4};
+loadState(traveler);
+act('select-spell',{spellId:'unknown'});
+assert.equal(take().activeSpell,null);
+tile(6,4); log(/Inspected Tile 6,4: floor stone/);
+tile(5,4); assert.deepEqual(take().dungeon.player,{x:5,y:4});
+const wallGame=structuredClone(traveler);
+const impassable=wallGame.dungeon.tiles.find(t=>t.terrain==='wall'&&wallGame.dungeon.tiles.some(f=>f.terrain==='floor'&&Math.abs(f.x-t.x)+Math.abs(f.y-t.y)===1));
+neighbor(wallGame,impassable); loadState(wallGame);
+tile(impassable.x,impassable.y); log(/stone blocks the way/);
+assert.deepEqual(take().dungeon.player,wallGame.dungeon.player);
+act('return-town'); tile(4,4); assert.match(e('map-title').textContent,/Town/);
+
+const packing=structuredClone(modified);
+packing.adventurer.pack=['Field Supply'];packing.adventurer.packLimit=1;
+neighbor(packing,stops.treasure);loadState(packing);moveTo(packing,stops.treasure);
+log(/but the Pack is full/);assert.deepEqual(take().adventurer.pack,['Field Supply']);
+assert.equal(take().dungeon.tiles[stops.treasure.y*28+stops.treasure.x].terrain,'floor');
+
+const guarded=fresh();
+guarded.dungeon.player={x:4,y:4};guarded.wardTurns=3;
+guarded.adventurer.defense=1;
+const brute={...guarded.dungeon.monsters[0],name:'Strong guard',behavior:'Guard',x:6,y:4,hp:8,maxHp:8,attack:12};
+const weakHexer={...guarded.dungeon.monsters[1],name:'Weak Hexer',behavior:'Hexer',x:7,y:4,attack:1};
+guarded.dungeon.monsters=[brute,weakHexer];
+loadState(guarded); assert.equal(key('ArrowRight'),true);
+log(/Strong guard hits/);log(/Weak Hexer's hex scatters/);
+assert.ok(take().adventurer.hp<guarded.adventurer.hp);
+assert.equal(take().adventurer.mana,guarded.adventurer.mana);
+
+const durable=structuredClone(ranged);
+durable.dungeon.monsters[0].hp=20; durable.dungeon.monsters[0].maxHp=20;
+loadState(durable); act('select-spell',{spellId:'spark'}); tile(6,4);
+const survived=take(); assert.equal(survived.dungeon.monsters.length,1);
+assert.ok(survived.dungeon.monsters[0].hp>0 && survived.dungeon.monsters[0].hp<20);
+
+store.delete(slot1.slice(0,-1)+'3');
+act('load'); act('save-slot',{slot:'3',intent:'load'});
+assert.equal(e('save-dialog').open,true,'A stale load action should leave the chooser open.');
+close('save-dialog');
+
+const hardened=structuredClone(fight);
+hardened.dungeon.monsters[0].hp=32;hardened.dungeon.monsters[0].maxHp=32;
+loadState(hardened); tile(5,4);
+log(/answers the noise/);
+assert.ok(take().dungeon.monsters[0].hp>0 && take().dungeon.monsters[0].hp<32);
+
+loadState(finalDungeon);
+act('enter-keep'); // A repeated click must preserve the current generated final floor.
+assert.equal(take().dungeon.tiles.filter(t=>t.terrain==='lens').length,1);
+const oldStair=structuredClone(finalDungeon);
+oldStair.dungeon.monsters=[];
+const obsolete=oldStair.dungeon.tiles[4*28+5];
+obsolete.terrain='stairs';obsolete.visible=true;
+oldStair.dungeon.player={x:4,y:4};
+loadState(oldStair); tile(5,4); assert.equal(take().floor,4);
+
+const legacyTerrain=structuredClone(modified);
+legacyTerrain.dungeon.player={x:4,y:4};
+const importedTerrain=legacyTerrain.dungeon.tiles[4*28+6];
+Object.assign(importedTerrain,{terrain:'old rug',visible:true});
+loadState(legacyTerrain); tile(6,4);
+log(/Inspected Tile 6,4: old rug/);
+assert.match(e('dungeon-view').innerHTML,/aria-label="Inspected Tile 6,4: old rug\.">\?/);
+for(const activeSpell of ['lost-spell','mend']){
+  const olderSave=structuredClone(modified);
+  olderSave.dungeon.player={x:4,y:4};
+  olderSave.activeSpell=activeSpell;
+  loadState(olderSave); tile(6,4);
+  assert.equal(take().adventurer.mana,olderSave.adventurer.mana);
+  assert.equal(take().turn,olderSave.turn);
+}
+
+const startupHandlers=new Map();
+const invalidStartup=vm.createContext({document:{
+    querySelector(selector){ return selector==='#new-game-dialog' ? new Element() : doc.querySelector(selector); },
+    addEventListener(name,listener){ startupHandlers.set(name,listener); },
+  },Element,HTMLElement:Element,HTMLDialogElement:Dialog,
+  localStorage:{getItem:()=>null,setItem:()=>assert.fail('startup should not write saves')},
+});
+vm.runInContext(code,invalidStartup,{timeout:3000});
+assert.throws(startupHandlers.get('DOMContentLoaded'),/Unexpected element at #new-game-dialog/);
+
 const raw=c.__coverage__['game.ts'];
 for(const k of ['statementMap','fnMap','branchMap']) assert.equal(JSON.stringify(raw[k]),JSON.stringify(i.lastFileCoverage()[k]));
-const all=createFileCoverage(raw).toSummary().toJSON();
+const startupRaw=invalidStartup.__coverage__['game.ts'];
+for(const k of ['statementMap','fnMap','branchMap']) assert.equal(JSON.stringify(startupRaw[k]),JSON.stringify(raw[k]));
+const combined=createFileCoverage(raw);
+combined.merge(startupRaw);
+const all=combined.toSummary().toJSON();
 assert.equal(process.version,"v24.20.0");
 console.log(JSON.stringify({checkout:require("node:child_process").execFileSync("git",["rev-parse","HEAD"],{encoding:"utf8"}).trim(),scope:["game.ts"],type:"real entry, VM DOM/storage doubles, no browser fidelity",lines:all.lines,branches:all.branches},null,2));
